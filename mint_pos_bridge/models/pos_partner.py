@@ -146,3 +146,51 @@ class ResPartner(models.Model):
         if self.ids:
             domain.append(('id', 'not in', self.ids))
         return self.sudo().search(domain)
+
+    @api.model
+    def _apply_dl_fingerprints(self, rows):
+        """Backfill x_dl_hash from an external DL source (e.g. Dutchie
+        identifications[].DriversLicenseId, fed in by a mintinvsvc/script
+        driver). Odoo never reads Dutchie itself — the caller passes the DL
+        transiently and we keep only the fingerprint.
+
+        `rows`: iterable of dicts, each with a raw 'drivers_license' plus one
+        of 'partner_id' or 'customer_id' (matched to x_dutchie_customer_id),
+        and optional 'state'.
+
+        Idempotent + non-destructive: computes the same HMAC used at signup,
+        writes it only where absent, and flags any resulting fingerprint
+        collision (e.g. a web signup + this synced profile) for merge review.
+        Raw DL is discarded after hashing. Returns per-outcome counts.
+        """
+        Partner = self.env['res.partner'].sudo()
+        updated = skipped = unmatched = flagged = 0
+        for row in rows or []:
+            dl = (row or {}).get('drivers_license')
+            if not dl:
+                skipped += 1
+                continue
+            partner = self.browse()
+            if row.get('partner_id'):
+                partner = Partner.browse(int(row['partner_id'])).exists()
+            elif row.get('customer_id'):
+                partner = Partner.search(
+                    [('x_dutchie_customer_id', '=', str(row['customer_id']))], limit=1)
+            if not partner:
+                unmatched += 1
+                continue
+            if partner.x_dl_hash:
+                skipped += 1
+                continue
+            h = self._dl_hash(dl, row.get('state'))
+            if not h:
+                skipped += 1
+                continue
+            partner.write({'x_dl_hash': h})
+            updated += 1
+            dupes = Partner.search([('x_dl_hash', '=', h), ('id', '!=', partner.id)])
+            if dupes:
+                (partner | dupes).write({'x_merge_needs_review': True})
+                flagged += 1
+        return {'updated': updated, 'skipped': skipped,
+                'unmatched': unmatched, 'flagged': flagged}

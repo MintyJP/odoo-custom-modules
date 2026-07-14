@@ -305,6 +305,23 @@ class MintCustomerAuth(http.Controller):
         if home_store_id and 'x_home_store_id' in pf:
             extra_vals['x_home_store_id'] = home_store_id
 
+        # Driver's-license identity fingerprint (PII-minimized). We hash the
+        # scanned license number transiently via mint_pos_bridge and persist
+        # ONLY the fingerprint — never the number/image (decision #3). After
+        # create, an equal fingerprint on other partners (e.g. Dutchie walk-in
+        # profiles) flags the cluster for merge review — non-destructive.
+        Partner = request.env['res.partner']
+        dl_raw = (data.get('documentNumber') or data.get('drivers_license') or '').strip()
+        dl_state = (data.get('documentState') or data.get('drivers_license_state') or '').strip()
+        dl_hash = ''
+        if dl_raw and 'x_dl_hash' in pf and hasattr(Partner, '_dl_hash'):
+            try:
+                dl_hash = Partner._dl_hash(dl_raw, dl_state)
+            except Exception as e:
+                _logger.warning('DL fingerprint failed at signup: %s', e)
+            if dl_hash:
+                extra_vals['x_dl_hash'] = dl_hash
+
         # Only block on existing WEB customer account. An internal employee
         # with login=<email> (share=False) must still be able to sign up as
         # a separate customer (their work identity stays disjoint).
@@ -321,6 +338,27 @@ class MintCustomerAuth(http.Controller):
                 no_reset_password=True,
                 tracking_disable=True,
             ).write({'password': password})
+
+            # DL identity match — flag this signup + any existing records that
+            # share its license fingerprint (e.g. the customer's Dutchie
+            # walk-in profiles) for merge review. Non-destructive: sets a
+            # boolean only, never merges or reassigns. Isolated so a match
+            # hiccup can't roll back the signup.
+            if dl_hash and 'x_merge_needs_review' in pf:
+                try:
+                    partner = user.partner_id
+                    matches = partner._find_dl_hash_matches(dl_raw, dl_state)
+                    if matches:
+                        (partner | matches).sudo().with_context(
+                            tracking_disable=True, mail_notrack=True
+                        ).write({'x_merge_needs_review': True})
+                        _logger.info(
+                            'DL match at signup: partner %s + %d existing record(s) '
+                            'flagged for merge review %s',
+                            partner.id, len(matches), matches.ids[:20])
+                except Exception as e:
+                    _logger.warning('DL match/flag failed for partner %s: %s',
+                                    user.partner_id.id, e)
 
             # SMS consent via the helper so the partner also gets the whitelist
             # category tag (a direct sms_opt_in write would skip it → texts blocked).

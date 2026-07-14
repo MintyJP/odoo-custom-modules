@@ -10,7 +10,11 @@ constraint live on `mint_dutchie_sync` (this module depends on it —
 see mint_pos_bridge/__manifest__.py). We do NOT redeclare the column
 here to avoid a duplicate constraint on module upgrade.
 """
-from odoo import fields, models
+import hashlib
+import hmac
+import secrets
+
+from odoo import api, fields, models
 
 
 PARTNER_ORIGINS = [
@@ -30,6 +34,21 @@ class ResPartner(models.Model):
         string='Dutchie Loyalty ID',
         index=True,
         copy=False,
+    )
+
+    # Driver's-license fingerprint — a salted one-way HMAC of the scanned /
+    # Dutchie license number (+ issuing state), NEVER the number or image
+    # itself. Honors PII-minimization decision #3 (Odoo #101243): we do not
+    # reintroduce the raw x_drivers_license fields removed in 0bd7454. The
+    # fingerprint is still the strongest real-human dedupe signal — two
+    # records for the same person hash identically, so signup can LINK/FLAG
+    # duplicates for review. Computed via _dl_hash(); matched via
+    # _find_dl_hash_matches(). Restricted to system users (PII-derived).
+    x_dl_hash = fields.Char(
+        string='DL Fingerprint',
+        index=True,
+        copy=False,
+        groups='base.group_system',
     )
 
     # Provenance — which system created this partner record.
@@ -71,9 +90,59 @@ class ResPartner(models.Model):
             has_identity = bool(
                 partner.x_dutchie_customer_id
                 or partner.x_dutchie_loyalty_id
+                or partner.x_dl_hash
                 or partner.phone
                 or partner.email
             )
             has_name = bool(partner.name and not partner.name.startswith('Walk-in #'))
             if has_identity and has_name:
                 partner.x_is_stub = False
+
+    # ── Driver's-license fingerprint (PII-minimized identity matching) ──────
+
+    @staticmethod
+    def _normalize_dl(dl):
+        """Uppercase + keep only alphanumerics so a scan and a Dutchie
+        identifications value compare equal regardless of spacing/dashes."""
+        if not dl:
+            return ''
+        return ''.join(ch for ch in str(dl).upper() if ch.isalnum())
+
+    @api.model
+    def _dl_hash_secret(self):
+        """Stable server-side secret for the DL HMAC. Auto-provisioned once
+        into ir.config_parameter (system-only). DL numbers are low-entropy,
+        so the secret is what stops the fingerprints being brute-forceable —
+        keep it secret; rotating it just forces a re-backfill."""
+        icp = self.env['ir.config_parameter'].sudo()
+        secret = icp.get_param('mint_pos_bridge.dl_hash_secret')
+        if not secret:
+            secret = secrets.token_hex(32)
+            icp.set_param('mint_pos_bridge.dl_hash_secret', secret)
+        return secret
+
+    @api.model
+    def _dl_hash(self, dl, state=None):
+        """HMAC-SHA256 hex of the normalized license (+ issuing state), or ''
+        when there's nothing to hash. Never stores or returns the raw number —
+        callers pass the DL transiently and keep only this fingerprint."""
+        norm = self._normalize_dl(dl)
+        if not norm:
+            return ''
+        st = (state or '').strip().upper()
+        msg = ('%s|%s' % (norm, st)).encode('utf-8')
+        secret = self._dl_hash_secret().encode('utf-8')
+        return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+    def _find_dl_hash_matches(self, dl, state=None):
+        """OTHER partners whose DL fingerprint equals this license's,
+        excluding records in `self`. Non-destructive: used to LINK/FLAG
+        duplicate identities (e.g. set x_merge_needs_review at signup) so a
+        human/merge step consolidates later. Never merges or reassigns."""
+        h = self._dl_hash(dl, state)
+        if not h:
+            return self.browse()
+        domain = [('x_dl_hash', '=', h)]
+        if self.ids:
+            domain.append(('id', 'not in', self.ids))
+        return self.sudo().search(domain)

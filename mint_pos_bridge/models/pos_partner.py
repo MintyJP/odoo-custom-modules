@@ -123,16 +123,21 @@ class ResPartner(models.Model):
 
     @api.model
     def _dl_hash(self, dl, state=None):
-        """HMAC-SHA256 hex of the normalized license (+ issuing state), or ''
-        when there's nothing to hash. Never stores or returns the raw number —
-        callers pass the DL transiently and keep only this fingerprint."""
+        """HMAC-SHA256 hex of the normalized license number, or '' when
+        there's nothing to hash. Never stores or returns the raw number —
+        callers pass the DL transiently and keep only this fingerprint.
+
+        The fingerprint is DL-number-only (issuing state is intentionally NOT
+        mixed in): the web signup does not forward the scanned state, so
+        folding state in here would make signup and the Dutchie backfill hash
+        differently and never collide. `state` is accepted for call-site
+        compatibility but ignored. Rare cross-jurisdiction DL collisions are
+        caught by the "flag for merge review" step (a human confirms)."""
         norm = self._normalize_dl(dl)
         if not norm:
             return ''
-        st = (state or '').strip().upper()
-        msg = ('%s|%s' % (norm, st)).encode('utf-8')
         secret = self._dl_hash_secret().encode('utf-8')
-        return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+        return hmac.new(secret, norm.encode('utf-8'), hashlib.sha256).hexdigest()
 
     def _find_dl_hash_matches(self, dl, state=None):
         """OTHER partners whose DL fingerprint equals this license's,
